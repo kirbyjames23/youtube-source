@@ -6,6 +6,7 @@ import com.sedmelluq.discord.lavaplayer.track.AudioItem;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack;
 import dev.lavalink.youtube.exceptions.CannotBeLoaded;
 import dev.lavalink.youtube.exceptions.ClientInformation;
+import dev.lavalink.youtube.exceptions.ClientException;
 import dev.lavalink.youtube.YoutubeAudioSourceManager;
 import dev.lavalink.youtube.clients.Web;
 import dev.lavalink.youtube.clients.WebEmbedded;
@@ -14,6 +15,7 @@ import dev.lavalink.youtube.oauth.OauthClient;
 import dev.lavalink.youtube.oauth.OauthConstants;
 import dev.lavalink.youtube.oauth.OauthToken;
 import dev.lavalink.youtube.plugin.rest.MinimalConfigRequest;
+import dev.lavalink.youtube.track.YoutubeAudioTrack;
 import dev.lavalink.youtube.track.YoutubePersistentHttpStream;
 import dev.lavalink.youtube.track.format.StreamFormat;
 import dev.lavalink.youtube.track.format.TrackFormats;
@@ -25,7 +27,10 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.SequenceInputStream;
 import java.net.URI;
 import java.util.Arrays;
 import java.util.List;
@@ -66,6 +71,7 @@ public class YoutubeRestHandler {
         }
 
         boolean foundFormats = false;
+        boolean forbidden = false;
         AudioTrack metadata = null;
 
         HttpInterface httpInterface = source.getInterface();
@@ -109,11 +115,13 @@ public class YoutubeRestHandler {
             try {
                 formats = client.loadFormats(source, httpInterface, videoId);
             } catch (CannotBeLoaded cbl) {
+                IOUtils.closeQuietly(httpInterface);
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST.value(),
                     "This video cannot be loaded. Reason: " + cbl.getCause().getMessage(), null);
             }  catch (Throwable t) {
                 log.debug("Client \"{}\" threw a non-fatal exception, storing and proceeding...", client.getIdentifier());
                 t.addSuppressed(ClientInformation.create(client));
+                forbidden |= ClientException.isForbidden(t);
                 lastException = t;
                 continue;
             }
@@ -125,49 +133,20 @@ public class YoutubeRestHandler {
 
             foundFormats = true;
             StreamFormat selectedFormat;
-
-            if (itag == null) {
-                selectedFormat = formats.getBestFormat();
-            } else {
-                selectedFormat = formats.getFormats().stream().filter(fmt -> fmt.getItag() == itag).findFirst()
-                    .orElse(null);
-            }
-
-            if (selectedFormat == null) {
-                log.debug("No suitable formats found. (Matching: {})", itag);
-                continue;
-            }
-
-            log.debug("Selected format {} for {}", selectedFormat.getItag(), videoId);
-
-            URI transformed = selectedFormat.getUrl();
-            if (client.requirePlayerScript()) {
-                URI resolved = source.getCipherManager().resolveFormatUrl(httpInterface, formats.getPlayerScriptUrl(), selectedFormat);
-                transformed = client.transformPlaybackUri(selectedFormat.getUrl(), resolved);
-            }
-
-            YoutubePersistentHttpStream httpStream = new YoutubePersistentHttpStream(httpInterface, transformed, selectedFormat.getContentLength());
-
-            boolean streamValidated = false;
-
+            InputStream httpStream;
             try {
-                int statusCode = httpStream.checkStatusCode();
-                streamValidated = statusCode == 200;
-
-                if (statusCode != 200) {
-                    log.debug("REST streaming with {} for {} returned status code {} when opening video stream", client.getIdentifier(), videoId, statusCode);
+                selectedFormat = itag == null ? formats.getBestFormat() : formats.getFormats().stream()
+                    .filter(fmt -> fmt.getItag() == itag).findFirst().orElse(null);
+                if (selectedFormat == null) {
+                    continue;
                 }
-            } catch (Throwable t) {
-                if ("Not success status code: 403".equals(t.getMessage())) {
-                    log.debug("REST streaming with {} for {} returned status code 403 when opening video stream", client.getIdentifier(), videoId);
-                } else {
-                    IOUtils.closeQuietly(httpStream, httpInterface);
-                    throw t;
-                }
-            }
 
-            if (!streamValidated) {
-                IOUtils.closeQuietly(httpStream);
+                httpStream = openStream(source, httpInterface, client, formats, selectedFormat,
+                    metadata == null ? 0 : metadata.getDuration());
+            } catch (Exception failure) {
+                forbidden |= ClientException.isForbidden(failure);
+                lastException = failure;
+                log.debug("Cannot open stream for {} with {}", videoId, client.getIdentifier(), failure);
                 continue;
             }
 
@@ -183,8 +162,10 @@ public class YoutubeRestHandler {
             };
 
             ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
-                .contentLength(selectedFormat.getContentLength())
                 .contentType(MediaType.parseMediaType(selectedFormat.getType().getMimeType()));
+            if (selectedFormat.getContentLength() > 0) {
+                builder.contentLength(selectedFormat.getContentLength());
+            }
 
             if (includeMetadata) {
                 String extension = selectedFormat.getInfo() != null ? selectedFormat.getInfo().extension : null;
@@ -209,18 +190,48 @@ public class YoutubeRestHandler {
 
         IOUtils.closeQuietly(httpInterface);
 
-        if (foundFormats) {
+        if (forbidden) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN.value(),
+                "YouTube denied access to the requested stream.", null);
+        }
+        if (lastException != null) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY.value(),
+                "No client could open the requested stream.", lastException);
+        }
+        if (foundFormats && itag != null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST.value(),
                 "No formats found with the requested itag.", null);
         }
-
-        if (lastException != null) {
-            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR.value(),
-                "This video cannot be loaded", lastException);
-        }
-
         throw new ResponseStatusException(HttpStatus.BAD_REQUEST.value(),
             "Could not find formats for the requested videoId.", null);
+    }
+
+    private static InputStream openStream(YoutubeAudioSourceManager source, HttpInterface httpInterface,
+                                          Client client, TrackFormats formats, StreamFormat format,
+                                          long durationMs) throws Exception {
+        InputStream stream;
+        if (format.isSabr()) {
+            stream = YoutubeAudioTrack.openSabrStream(source, httpInterface, client, formats, format, durationMs);
+        } else {
+            URI url = format.getUrl();
+            if (client.requirePlayerScript()) {
+                URI resolved = source.getCipherManager().resolveFormatUrl(httpInterface, formats.getPlayerScriptUrl(), format);
+                url = client.transformPlaybackUri(url, resolved);
+            }
+            stream = new YoutubePersistentHttpStream(httpInterface, url, format.getContentLength());
+        }
+
+        // Validate the first audio bytes before committing the HTTP response.
+        try {
+            byte[] first = stream.readNBytes(1024);
+            if (first.length == 0) {
+                throw new IOException("Empty YouTube stream");
+            }
+            return new SequenceInputStream(new ByteArrayInputStream(first), stream);
+        } catch (Exception failure) {
+            IOUtils.closeQuietly(stream);
+            throw failure;
+        }
     }
 
     @GetMapping("/youtube")

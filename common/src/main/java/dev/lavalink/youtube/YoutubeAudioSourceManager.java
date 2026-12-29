@@ -255,7 +255,8 @@ public class YoutubeAudioSourceManager implements AudioSourceManager {
                 }
 
                 boolean shouldLogOauthWarning = !loggedOauthClientNoAccountWarning && client.getOauthClient() != null &&
-                    !getOauth2Handler().getTokens(client.getOauthClient()).isEmpty() && client.getOptions().getPlayback();
+                    getOauth2Handler().getTokens(client.getOauthClient()).stream().noneMatch(token -> token.isValid()) &&
+                    client.getOptions().getPlayback();
 
                 if (shouldLogOauthWarning) {
                     loggedOauthClientNoAccountWarning = true;
@@ -284,6 +285,11 @@ public class YoutubeAudioSourceManager implements AudioSourceManager {
 
         if (!exceptions.isEmpty()) {
             if (item == null) {
+                boolean search = reference.identifier.startsWith(SEARCH_PREFIX) || reference.identifier.startsWith(MUSIC_SEARCH_PREFIX);
+                if (search && exceptions.stream().allMatch(failure -> failure.isForbidden())) {
+                    throw new FriendlyException("YouTube denied this search (HTTP 403).", Severity.COMMON,
+                        new AllClientsFailedException(exceptions));
+                }
                 throw new AllClientsFailedException(exceptions);
             }
 

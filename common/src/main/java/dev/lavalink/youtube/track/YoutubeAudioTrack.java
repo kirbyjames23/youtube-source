@@ -200,6 +200,18 @@ public class YoutubeAudioTrack extends DelegatedAudioTrack {
                            Client client,
                            TrackFormats formats,
                            StreamFormat format) throws Exception {
+    try (SabrStream stream = openSabrStream(sourceManager, httpInterface, client, formats, format, trackInfo.length)) {
+      if (format.getType().getMimeType().endsWith("/webm")) {
+        processDelegate(new MatroskaAudioTrack(trackInfo, stream), localExecutor);
+      } else {
+        processDelegate(new MpegAudioTrack(trackInfo, stream), localExecutor);
+      }
+    }
+  }
+
+  public static SabrStream openSabrStream(YoutubeAudioSourceManager sourceManager, HttpInterface httpInterface,
+                                           Client client, TrackFormats formats, StreamFormat format,
+                                           long durationMs) throws IOException, URISyntaxException {
     SabrClientInfo clientInfo = client.getSabrClientInfo(httpInterface);
     String serverAbrStreamingUrl = formats.getServerAbrStreamingUrl();
     String ustreamerConfig = formats.getVideoPlaybackUstreamerConfig();
@@ -210,25 +222,19 @@ public class YoutubeAudioTrack extends DelegatedAudioTrack {
               "(missing client info, streaming URL or ustreamer config)"));
     }
 
-    URI resolvedUrl = resolveSabrUrl(httpInterface, client, formats, format, serverAbrStreamingUrl);
+    URI resolvedUrl = resolveSabrUrl(sourceManager, httpInterface, client, formats, format, serverAbrStreamingUrl);
     byte[] ustreamerBytes = decodeBase64(ustreamerConfig);
     byte[] poTokenBytes = client.getPoToken() != null ? decodeBase64(client.getPoToken()) : null;
     FormatId formatId = new FormatId(format.getItag(), format.getLastModified(), format.getXtags());
 
     log.debug("Starting SABR track from client {} (itag {}): {}", client.getIdentifier(), format.getItag(), resolvedUrl);
 
-    try (SabrStream stream = new SabrStream(httpInterface, resolvedUrl, ustreamerBytes, poTokenBytes,
-        clientInfo, formatId, format.isDrc(), format.getContentLength(), trackInfo.length)) {
-      if (format.getType().getMimeType().endsWith("/webm")) {
-        processDelegate(new MatroskaAudioTrack(trackInfo, stream), localExecutor);
-      } else {
-        processDelegate(new MpegAudioTrack(trackInfo, stream), localExecutor);
-      }
-    }
+    return new SabrStream(httpInterface, resolvedUrl, ustreamerBytes, poTokenBytes,
+        clientInfo, formatId, format.isDrc(), format.getContentLength(), durationMs);
   }
 
   @NotNull
-  private URI resolveSabrUrl(HttpInterface httpInterface,
+  private static URI resolveSabrUrl(YoutubeAudioSourceManager sourceManager, HttpInterface httpInterface,
                              Client client,
                              TrackFormats formats,
                              StreamFormat format,

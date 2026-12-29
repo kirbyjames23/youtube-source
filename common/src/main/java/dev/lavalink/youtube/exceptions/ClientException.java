@@ -18,6 +18,22 @@ public class ClientException extends RuntimeException {
     }
 
     @NotNull
+    public boolean isForbidden() {
+        return isForbidden(getCause());
+    }
+
+    public static boolean isForbidden(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            String message = cause.getMessage();
+            if (message != null && (message.contains("status code: 403") ||
+                message.contains("status code for search response: 403") ||
+                message.contains("status code for search music response: 403"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public Client getClient() {
         return client;
     }
